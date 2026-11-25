@@ -32,8 +32,11 @@ module smagorinsky_alg_mod
   use vert_smag_wind_kernel_mod,          only: vert_smag_wind_kernel_type
 
   use log_mod,                   only: log_event,         &
+                                       log_at_level,      &
+                                       LOG_LEVEL_DEBUG,   &
                                        LOG_LEVEL_INFO,    &
                                        LOG_LEVEL_ERROR
+  use sci_field_minmax_alg_mod,  only: log_field_minmax
   use mesh_mod,                  only: mesh_type
   use io_config_mod,             only: write_conservation_diag
   use timing_mod,                only: start_timing, stop_timing, tik, LPROF
@@ -124,6 +127,9 @@ subroutine smagorinsky_alg(dtheta_io, du_io, mr, theta, u, &
     type( field_type ) :: dtheta_vert, dmr_v_vert, dmr_cl_vert, dmr_ci_vert
     type( field_type ) :: u_phys, du_vert, rhokm_w2, mass_w2
 
+    ! Per-step increments, only used for logging
+    type( field_type ) :: log_inc_wth, log_inc_w2
+
     type( mesh_type ), pointer :: mesh => null()
 
     logical :: use_moisture
@@ -133,16 +139,16 @@ subroutine smagorinsky_alg(dtheta_io, du_io, mr, theta, u, &
 
     if ( LPROF ) call start_timing( id, 'smagorinsky' )
 
-    call log_event( 'Applying Smagorinsky mixing', LOG_LEVEL_INFO )
+    call log_event( 'smagorinsky_alg_mod: Applying Smagorinsky mixing', LOG_LEVEL_INFO )
 
     use_moisture = ( moisture_formulation /= moisture_formulation_dry )
 
     if ( vertical_smagorinsky ) then
       if ( boundary_layer == boundary_layer_um ) call log_event(               &
-        'vertical_smagorinsky cannot be used with the UM boundary layer, ' //  &
+        'smagorinsky_alg_mod: vertical_smagorinsky cannot be used with the UM boundary layer, ' //  &
         'which does its own vertical mixing', LOG_LEVEL_ERROR )
       if ( smag_prandtl <= 0.0_r_def ) call log_event(                         &
-        'smag_prandtl must be positive for vertical_smagorinsky',              &
+        'smagorinsky_alg_mod: smag_prandtl must be positive for vertical_smagorinsky',              &
         LOG_LEVEL_ERROR )
     end if
 
@@ -169,13 +175,13 @@ subroutine smagorinsky_alg(dtheta_io, du_io, mr, theta, u, &
       ! Use stability-dependent diffusion coefficient from UM BL scheme
       ! This will be the blended BL-Smag coefficient if mixing_option='blending'
       ! Vertical mixing is done by the BL scheme
-      call log_event( 'Using stability-dependent Smagorinsky coefficient', LOG_LEVEL_INFO )
+      call log_event( 'smagorinsky_alg_mod: Using stability-dependent Smagorinsky coefficient', LOG_LEVEL_INFO )
 
     else if ( vertical_smagorinsky ) then
 
       ! Lilly (1962) coefficient with a moist parcel-test N**2, used for both
       ! the horizontal and the vertical mixing
-      call log_event( 'Using Lilly stability-dependent Smagorinsky coefficient', &
+      call log_event( 'smagorinsky_alg_mod: Using Lilly stability-dependent Smagorinsky coefficient', &
                       LOG_LEVEL_INFO )
       call derived_fields%get_field('shear', shear)
       call derived_fields%get_field('smag_n_squared', n_squared)
@@ -212,7 +218,7 @@ subroutine smagorinsky_alg(dtheta_io, du_io, mr, theta, u, &
 
     else ! Without UM BL scheme
 
-      call log_event( 'Using pure Smagorinsky coefficient', LOG_LEVEL_INFO )
+      call log_event( 'smagorinsky_alg_mod: Using pure Smagorinsky coefficient', LOG_LEVEL_INFO )
       ! Calculate visc_h and visc_m as (mix_factor * delta)**2 * shear
       call derived_fields%get_field('shear', shear)
       ! delta is calculated in sci_calc_delta_at_wtheta_kernel_mod.F90
@@ -344,7 +350,55 @@ subroutine smagorinsky_alg(dtheta_io, du_io, mr, theta, u, &
                                     rho, height_wth, dt )
 
     !--------------------------------------------------------------------------
-    ! 5. Apply the increments
+    ! 5. Log the min/max of the coefficients and of the increments over the
+    !    step. Horizontal increments are held as rates, so are scaled by dt;
+    !    wind increments are divided by the face area to give m s-1.
+    !--------------------------------------------------------------------------
+    if ( log_at_level(LOG_LEVEL_DEBUG) ) then
+
+      call log_field_minmax( LOG_LEVEL_DEBUG, 'smagorinsky_alg_mod: visc_h', visc_h )
+      call log_field_minmax( LOG_LEVEL_DEBUG, 'smagorinsky_alg_mod: visc_m', visc_m )
+      if ( vertical_smagorinsky )                                           &
+        call log_field_minmax( LOG_LEVEL_DEBUG, 'smagorinsky_alg_mod: n_squared', n_squared )
+
+      call theta%copy_field_properties(log_inc_wth)
+      call u%copy_field_properties(log_inc_w2)
+      dA => get_da_at_w2(mesh%get_id())
+
+      call invoke( a_times_X( log_inc_wth, dt, dtheta ) )
+      call log_field_minmax( LOG_LEVEL_DEBUG, 'smagorinsky_alg_mod: dtheta horiz',          &
+                             log_inc_wth )
+      call invoke( a_times_X( log_inc_w2, dt, du ),                         &
+                   inc_X_divideby_Y( log_inc_w2, dA ) )
+      call log_field_minmax( LOG_LEVEL_DEBUG, 'smagorinsky_alg_mod: du horiz', log_inc_w2 )
+      if ( use_moisture ) then
+        call invoke( a_times_X( log_inc_wth, dt, dmr_v ) )
+        call log_field_minmax( LOG_LEVEL_DEBUG, 'smagorinsky_alg_mod: dmr_v horiz',         &
+                               log_inc_wth )
+        call invoke( a_times_X( log_inc_wth, dt, dmr_cl ) )
+        call log_field_minmax( LOG_LEVEL_DEBUG, 'smagorinsky_alg_mod: dmr_cl horiz',        &
+                               log_inc_wth )
+      end if
+
+      if ( vertical_smagorinsky ) then
+        call log_field_minmax( LOG_LEVEL_DEBUG, 'smagorinsky_alg_mod: dtheta vert',         &
+                               dtheta_vert )
+        call invoke( X_divideby_Y( log_inc_w2, du_vert, dA ) )
+        call log_field_minmax( LOG_LEVEL_DEBUG, 'smagorinsky_alg_mod: du vert', log_inc_w2 )
+        if ( use_moisture ) then
+          call log_field_minmax( LOG_LEVEL_DEBUG, 'smagorinsky_alg_mod: dmr_v vert',        &
+                                 dmr_v_vert )
+          call log_field_minmax( LOG_LEVEL_DEBUG, 'smagorinsky_alg_mod: dmr_cl vert',       &
+                                 dmr_cl_vert )
+          call log_field_minmax( LOG_LEVEL_DEBUG, 'smagorinsky_alg_mod: dmr_ci vert',       &
+                                 dmr_ci_vert )
+        end if
+      end if
+
+    end if
+
+    !--------------------------------------------------------------------------
+    ! 6. Apply the increments
     !--------------------------------------------------------------------------
     if (use_moisture) then
       call invoke( inc_X_plus_bY( mr(imr_v), dt, dmr_v ),    &
